@@ -11,7 +11,6 @@ than enumerating every tool: a regression elsewhere should be caught in review
 by pattern-matching against these.
 """
 
-import io
 import logging
 import os
 import subprocess
@@ -234,9 +233,11 @@ async def test_create_drive_file_hides_url_and_local_path(caplog, monkeypatch):
 
     secret_path = f"/private/tmp/{SECRET}.txt"
     file_url = f"file://{secret_path}"
-    monkeypatch.setattr(
-        drive_tools, "open_validated_file", lambda _path: io.BytesIO(b"secret payload")
-    )
+    path_obj = Mock()
+    path_obj.exists.return_value = True
+    path_obj.is_file.return_value = True
+    path_obj.read_bytes.return_value = b"secret payload"
+    monkeypatch.setattr(drive_tools, "validate_file_path", lambda _path: path_obj)
 
     service = Mock()
     service.files().get().execute.return_value = {
@@ -276,7 +277,7 @@ async def test_create_drive_file_failure_hides_local_path_at_error(caplog, monke
     def fail_validation(_path):
         raise FileNotFoundError(f"Path does not exist: {secret_path}")
 
-    monkeypatch.setattr(drive_tools, "open_validated_file", fail_validation)
+    monkeypatch.setattr(drive_tools, "validate_file_path", fail_validation)
     service = Mock()
     service.files().get().execute.return_value = {
         "id": "root",

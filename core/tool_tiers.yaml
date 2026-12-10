@@ -47,7 +47,7 @@ calendar:
     - get_events
     - manage_event
   extended:
-    - manage_calendar
+    - create_calendar
     - query_freebusy
     - manage_out_of_office
     - manage_focus_time
@@ -126,7 +126,8 @@ slides:
     - get_presentation
   extended:
     - batch_update_presentation
-    - render_page_to_image
+    - get_page
+    - get_page_thumbnail
   complete:
     - list_presentation_comments
     - manage_presentation_comment

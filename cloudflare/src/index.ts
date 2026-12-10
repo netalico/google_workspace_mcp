@@ -9,10 +9,7 @@ interface Env {
 
 export class WorkspaceMcp extends Container<Env> {
 	defaultPort = 8000;
-	// OAuth proxy state (client registrations, issued tokens) is in Firestore and
-	// Google credentials are in GCS, so both survive restarts. Live MCP
-	// streamable-HTTP sessions are still in-process, and a cold boot is slow, so
-	// keep the instance warm through a workday lull.
+	// OAuth 2.1 sessions live in-process; keep the instance warm through a workday lull.
 	sleepAfter = "2h";
 
 	constructor(ctx: DurableObjectState, env: Env) {
@@ -47,9 +44,8 @@ export class WorkspaceMcp extends Container<Env> {
 
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
-		// Single shared instance. OAuth proxy state is Firestore-backed and
-		// credentials are GCS-backed, but MCP streamable-HTTP session IDs live
-		// in the container's memory, so every request must land on the same one.
+		// Single shared instance: OAuth 2.1 session state is in-memory in the
+		// container, so every request must land on the same one.
 		return getContainer(env.WORKSPACE_MCP, "main").fetch(request);
 	},
 

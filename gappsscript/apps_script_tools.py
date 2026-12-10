@@ -17,12 +17,10 @@ from mcp.types import ToolAnnotations
 from auth.service_decorator import require_google_service
 from core.server import server
 from core.utils import ObjectList, UserInputError, handle_http_errors
-from gdrive.drive_helpers import flag_incomplete_search
 
 logger = logging.getLogger(__name__)
 
 _VALID_SCRIPT_FILE_TYPES = frozenset({"SERVER_JS", "HTML", "JSON"})
-_SCRIPT_MIME_TYPE = "application/vnd.google-apps.script"
 
 # These locks serialize updates only within this process. Other worker
 # processes or service instances can still race while merging the same script_id.
@@ -118,15 +116,12 @@ async def _list_script_projects_impl(
     )
 
     # Search for Apps Script files using Drive API
-    query = f"mimeType='{_SCRIPT_MIME_TYPE}' and trashed=false"
+    query = "mimeType='application/vnd.google-apps.script' and trashed=false"
     request_params = {
         "q": query,
         "pageSize": page_size,
-        "fields": "nextPageToken, incompleteSearch, files(id, name, createdTime, modifiedTime)",
+        "fields": "nextPageToken, files(id, name, createdTime, modifiedTime)",
         "orderBy": "modifiedTime desc",
-        "supportsAllDrives": True,
-        "includeItemsFromAllDrives": True,
-        "corpora": "allDrives",
     }
     if page_token:
         request_params["pageToken"] = page_token
@@ -135,8 +130,8 @@ async def _list_script_projects_impl(
 
     files = response.get("files", [])
 
-    if not files and "nextPageToken" not in response:
-        return flag_incomplete_search("No Apps Script projects found.", response)
+    if not files:
+        return "No Apps Script projects found."
 
     output = [f"Found {len(files)} Apps Script projects:"]
     for file in files:
@@ -155,7 +150,7 @@ async def _list_script_projects_impl(
     logger.info(
         f"[list_script_projects] Found {len(files)} projects for {user_google_email}"
     )
-    return flag_incomplete_search("\n".join(output), response)
+    return "\n".join(output)
 
 
 def _require_project_action_service(action_services):
@@ -512,53 +507,44 @@ async def _run_script_function_impl(
     if parameters:
         request_body["parameters"] = parameters
 
-    if not deployment_id:
-        deployment_id = await _resolve_execution_deployment_id(service, script_id)
+    try:
         if not deployment_id:
+            deployment_id = await _resolve_execution_deployment_id(service, script_id)
+            if not deployment_id:
+                return (
+                    "Execution failed\n"
+                    f"Function: {function_name}\n"
+                    "Error: No versioned API Executable deployment was found. In the "
+                    "Apps Script editor, use Deploy > New deployment > API Executable. "
+                    "The script and caller must share a standard Google Cloud project. "
+                    "manage_deployment(action='create') is sufficient only when the "
+                    "script manifest already defines executionApi."
+                )
+
+        response = await asyncio.to_thread(
+            service.scripts().run(scriptId=deployment_id, body=request_body).execute
+        )
+
+        if "error" in response:
+            error_details = response["error"]
+            error_message = error_details.get("message", "Unknown error")
             return (
-                "Execution failed\n"
-                f"Function: {function_name}\n"
-                "Error: No versioned API Executable deployment was found. In the "
-                "Apps Script editor, use Deploy > New deployment > API Executable. "
-                "The script and caller must share a standard Google Cloud project. "
-                "manage_deployment(action='create') is sufficient only when the "
-                "script manifest already defines executionApi."
+                f"Execution failed\nFunction: {function_name}\nError: {error_message}"
             )
 
-    response = await asyncio.to_thread(
-        service.scripts().run(scriptId=deployment_id, body=request_body).execute
-    )
+        result = response.get("response", {}).get("result")
+        output = [
+            "Execution successful",
+            f"Function: {function_name}",
+            f"Result: {result}",
+        ]
 
-    if "error" in response:
-        error_details = response["error"]
-        error_message = error_details.get("message", "Unknown error")
-        return f"Execution failed\nFunction: {function_name}\nError: {error_message}"
+        logger.info(f"[run_script_function] Successfully executed {function_name}")
+        return "\n".join(output)
 
-    result = response.get("response", {}).get("result")
-    output = [
-        "Execution successful",
-        f"Function: {function_name}",
-        f"Result: {result}",
-    ]
-
-    logger.info(f"[run_script_function] Successfully executed {function_name}")
-    return "\n".join(output)
-
-
-async def _list_all_pages(list_method: Any, script_id: str, key: str) -> List[Any]:
-    """Collect every page of a script-scoped list call (deployments, versions)."""
-    items = []
-    page_token = None
-    while True:
-        list_params = {"scriptId": script_id}
-        if page_token:
-            list_params["pageToken"] = page_token
-
-        response = await asyncio.to_thread(list_method(**list_params).execute)
-        items.extend(response.get(key, []))
-        page_token = response.get("nextPageToken")
-        if not page_token:
-            return items
+    except Exception as e:
+        logger.error(f"[run_script_function] Execution error: {str(e)}")
+        return f"Execution failed\nFunction: {function_name}\nError: {str(e)}"
 
 
 async def _resolve_execution_deployment_id(
@@ -566,9 +552,20 @@ async def _resolve_execution_deployment_id(
     script_id: str,
 ) -> Optional[str]:
     """Return the newest versioned API Executable deployment for a project."""
-    all_deployments = await _list_all_pages(
-        service.projects().deployments().list, script_id, "deployments"
-    )
+    all_deployments = []
+    page_token = None
+    while True:
+        list_params = {"scriptId": script_id}
+        if page_token:
+            list_params["pageToken"] = page_token
+
+        response = await asyncio.to_thread(
+            service.projects().deployments().list(**list_params).execute
+        )
+        all_deployments.extend(response.get("deployments", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
 
     candidates = [
         deployment
@@ -772,9 +769,11 @@ async def _list_deployments_impl(
     """Internal implementation for list_deployments."""
     logger.info(f"[list_deployments] Email: {user_google_email}, ID: {script_id}")
 
-    deployments = await _list_all_pages(
-        service.projects().deployments().list, script_id, "deployments"
+    response = await asyncio.to_thread(
+        service.projects().deployments().list(scriptId=script_id).execute
     )
+
+    deployments = response.get("deployments", [])
 
     if not deployments:
         return f"No deployments found for script: {script_id}"
@@ -848,28 +847,20 @@ async def _update_deployment_impl(
         f"[update_deployment] Email: {user_google_email}, Script: {script_id}, Deployment: {deployment_id}"
     )
 
-    async with _get_script_update_lock(script_id):
-        current = await asyncio.to_thread(
-            service.projects()
-            .deployments()
-            .get(scriptId=script_id, deploymentId=deployment_id)
-            .execute
-        )
-        deployment_config: Dict[str, Any] = dict(current.get("deploymentConfig") or {})
-        deployment_config["scriptId"] = script_id
-        if version_number is not None:
-            deployment_config["versionNumber"] = version_number
-        if description and description.strip():
-            deployment_config["description"] = description
+    deployment_config: Dict[str, Any] = {"scriptId": script_id}
+    if version_number is not None:
+        deployment_config["versionNumber"] = version_number
+    if description:
+        deployment_config["description"] = description
 
-        request_body = {"deploymentConfig": deployment_config}
+    request_body = {"deploymentConfig": deployment_config}
 
-        deployment = await asyncio.to_thread(
-            service.projects()
-            .deployments()
-            .update(scriptId=script_id, deploymentId=deployment_id, body=request_body)
-            .execute
-        )
+    deployment = await asyncio.to_thread(
+        service.projects()
+        .deployments()
+        .update(scriptId=script_id, deploymentId=deployment_id, body=request_body)
+        .execute
+    )
 
     deployment_config_resp = deployment.get("deploymentConfig", {})
     resolved_version = deployment_config_resp.get("versionNumber", version_number)
@@ -917,30 +908,28 @@ async def _list_script_processes_impl(
     user_google_email: str,
     page_size: int = 50,
     script_id: Optional[str] = None,
-    page_token: Optional[str] = None,
 ) -> str:
     """Internal implementation for list_script_processes."""
     logger.info(
         f"[list_script_processes] Email: {user_google_email}, PageSize: {page_size}"
     )
 
-    params: Dict[str, Any] = {"pageSize": page_size}
-    if page_token:
-        params["pageToken"] = page_token
     if script_id:
         # processes.list() has no top-level scriptId parameter; the
         # script-scoped endpoint takes it directly.
         response = await asyncio.to_thread(
             service.processes()
-            .listScriptProcesses(scriptId=script_id, **params)
+            .listScriptProcesses(scriptId=script_id, pageSize=page_size)
             .execute
         )
     else:
-        response = await asyncio.to_thread(service.processes().list(**params).execute)
+        response = await asyncio.to_thread(
+            service.processes().list(pageSize=page_size).execute
+        )
 
     processes = response.get("processes", [])
 
-    if not processes and "nextPageToken" not in response:
+    if not processes:
         return "No recent script executions found."
 
     output = ["Recent script executions:", ""]
@@ -956,9 +945,6 @@ async def _list_script_processes_impl(
         output.append(f"   Started: {start_time}")
         output.append(f"   Duration: {duration}")
         output.append("")
-
-    if "nextPageToken" in response:
-        output.append(f"Next page token: {response['nextPageToken']}")
 
     logger.info(f"[list_script_processes] Found {len(processes)} processes")
     return "\n".join(output)
@@ -980,18 +966,7 @@ async def _delete_script_project_impl(
     )
 
     # Apps Script projects are stored as Drive files
-    file_info = await asyncio.to_thread(
-        service.files()
-        .get(fileId=script_id, fields="mimeType", supportsAllDrives=True)
-        .execute
-    )
-    if file_info.get("mimeType") != _SCRIPT_MIME_TYPE:
-        raise UserInputError(
-            f"{script_id} is not an Apps Script project, so it was not deleted."
-        )
-    await asyncio.to_thread(
-        service.files().delete(fileId=script_id, supportsAllDrives=True).execute
-    )
+    await asyncio.to_thread(service.files().delete(fileId=script_id).execute)
 
     logger.info(f"[delete_script_project] Deleted script {script_id}")
     return f"Deleted Apps Script project: {script_id}"
@@ -1058,9 +1033,11 @@ async def _list_versions_impl(
     """Internal implementation for list_versions."""
     logger.info(f"[list_versions] Email: {user_google_email}, ScriptID: {script_id}")
 
-    versions = await _list_all_pages(
-        service.projects().versions().list, script_id, "versions"
+    response = await asyncio.to_thread(
+        service.projects().versions().list(scriptId=script_id).execute
     )
+
+    versions = response.get("versions", [])
 
     if not versions:
         return f"No versions found for script: {script_id}"
@@ -1319,7 +1296,6 @@ async def get_script_activity(
     script_id: Optional[str] = None,
     page_size: int = 50,
     metrics_granularity: str = "DAILY",
-    page_token: Optional[str] = None,
 ) -> str:
     """
     Read execution activity for scripts: recent processes or aggregate metrics.
@@ -1328,7 +1304,7 @@ async def get_script_activity(
         - "processes": List recent execution processes. Without script_id, lists
           the user's own recent runs; with script_id, lists all processes for
           that script visible to the user (including runs by others). Optional
-          page_size and page_token.
+          page_size.
         - "metrics": Get aggregate execution metrics (active users, total and
           failed executions) for one script. Requires script_id; optional
           metrics_granularity ("DAILY" or "WEEKLY").
@@ -1341,8 +1317,6 @@ async def get_script_activity(
             processes).
         page_size: Number of results for processes (default: 50).
         metrics_granularity: Granularity for metrics - "DAILY" or "WEEKLY".
-        page_token: Token from a previous processes call for the next page.
-            Keep script_id and page_size unchanged between pages.
 
     Returns:
         str: Formatted process list or metrics data.
@@ -1350,7 +1324,7 @@ async def get_script_activity(
     action = action.lower().strip()
     if action == "processes":
         return await _list_script_processes_impl(
-            service, user_google_email, page_size, script_id, page_token=page_token
+            service, user_google_email, page_size, script_id
         )
     elif action == "metrics":
         if not script_id:

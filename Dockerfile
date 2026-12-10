@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.11-slim
 
 WORKDIR /app
 
@@ -15,9 +15,6 @@ COPY . .
 # Install Python dependencies using uv sync
 # --extra otel ships the OpenTelemetry SDK/exporter so tracing can be enabled at
 # runtime via OTEL_* env vars; it stays a no-op unless an OTLP endpoint is set.
-# Netalico: --extra gcs backs the GCS credential store and --extra firestore
-# backs WORKSPACE_MCP_OAUTH_PROXY_STORAGE_BACKEND=firestore. Upstream also
-# installs --extra valkey; this deployment does not use Valkey, so it is left out.
 RUN uv sync --frozen --no-dev --extra disk --extra otel --extra gcs --extra firestore
 
 # Create non-root user for security
@@ -44,10 +41,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
 # Set environment variables for Python startup args
 ENV TOOL_TIER=""
 ENV TOOLS=""
-
-# Return freed blocks of 128 KiB and larger to the OS; glibc otherwise raises
-# this threshold at runtime and keeps them, so resident memory only grows.
-ENV MALLOC_MMAP_THRESHOLD_=131072
 
 # Use entrypoint for the base command and CMD for args
 ENTRYPOINT ["/bin/sh", "-c"]
