@@ -410,6 +410,19 @@ def test_google_provider_challenges_with_tool_scopes():
     assert provider.get_challenge_scopes(["openid"]) == ["openid"]
 
 
+def test_google_provider_refreshes_upstream_without_scope_param():
+    """Refresh must not narrow the Google token to the identity scopes.
+
+    Netalico 2026-12-09: after v2.10.0, refreshes sent ``scope=userinfo.email
+    openid`` and Google returned tokens no tool could use.
+    """
+    provider = _make_workspace_google_provider()
+
+    assert provider._prepare_scopes_for_upstream_refresh(
+        ["https://www.googleapis.com/auth/userinfo.email", "openid"]
+    ) == []
+
+
 @pytest.mark.skipif(
     not hasattr(GoogleProvider, "challenge_scopes"),
     reason="WWW-Authenticate scope challenge requires FastMCP 4",
