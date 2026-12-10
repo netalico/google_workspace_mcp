@@ -86,6 +86,18 @@ class WorkspaceGoogleProvider(GoogleProvider):
             return self.client_registration_options.valid_scopes
         return required_scopes
 
+    def _prepare_scopes_for_upstream_refresh(self, scopes: List[str]) -> List[str]:
+        """Refresh Google tokens without a ``scope`` parameter (Netalico patch).
+
+        FastMCP passes the refresh token's stored scopes to Google. Since
+        protocol auth was relaxed to the identity scopes (#733), those can be
+        just ``userinfo.email openid``, and Google then *downscopes* the new
+        access token to them: every tool fails with "lack required scopes"
+        while the refresh token itself still holds the full grant. Omitting
+        ``scope`` makes Google return a token for the whole original grant.
+        """
+        return []
+
 
 _auth_provider: Optional[GoogleProvider] = None
 _oauth_client_storage = None
