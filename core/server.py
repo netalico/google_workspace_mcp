@@ -46,7 +46,12 @@ from auth.oauth_responses import (
     create_success_response,
     create_server_error_response,
 )
-from auth.scopes import PROTOCOL_AUTH_SCOPES, SCOPES, get_current_scopes  # noqa
+from auth.scopes import (  # noqa
+    BASE_SCOPES,
+    PROTOCOL_AUTH_SCOPES,
+    SCOPES,
+    get_current_scopes,
+)
 from core.config import (
     USER_GOOGLE_EMAIL,
     get_transport_mode,
@@ -59,6 +64,7 @@ from fastmcp import FastMCP
 from auth.google_oauth_provider import GoogleProvider
 from fastmcp.server.lifespan import lifespan
 from fastmcp.utilities.types import AnyFunction
+from mcp.server.auth.provider import TokenError
 from mcp.types import ToolAnnotations, Icon
 from starlette.applications import Starlette
 from starlette.datastructures import MutableHeaders
@@ -68,6 +74,18 @@ from starlette.types import ASGIApp, Scope, Receive, Send
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+_IDENTITY_ONLY_SCOPES = frozenset(BASE_SCOPES) | {"email", "profile"}
+
+
+def _is_identity_only(scopes) -> bool:
+    """True when a grant holds identity scopes and nothing a tool can use.
+
+    An empty or unknown scope list is not treated as identity-only.
+    """
+    granted = set(scopes or [])
+    return bool(granted) and granted <= _IDENTITY_ONLY_SCOPES
 
 
 class WorkspaceGoogleProvider(GoogleProvider):
@@ -85,6 +103,37 @@ class WorkspaceGoogleProvider(GoogleProvider):
         if required_scopes is None:
             return self.client_registration_options.valid_scopes
         return required_scopes
+
+    async def load_access_token(self, token: str):
+        """Treat an identity-only Google grant as signed out (Netalico patch).
+
+        Connections made before v2.10.0 granted only ``userinfo.email openid``,
+        so every tool failed with "lack required scopes". Returning None gives
+        the client a 401 whose challenge names the tool scopes, and Claude asks
+        the person to reconnect, which now requests the full set.
+        """
+        access_token = await super().load_access_token(token)
+        if access_token is not None and _is_identity_only(access_token.scopes):
+            logger.info(
+                "Rejecting identity-only Google grant (scopes=%s); client must re-authorize",
+                sorted(access_token.scopes or []),
+            )
+            return None
+        return access_token
+
+    async def exchange_refresh_token(self, client, refresh_token, scopes):
+        """Refuse to refresh an identity-only grant, forcing a full sign-in.
+
+        Without this, a client answering the 401 above with a refresh would
+        get the same narrow token back and loop.
+        """
+        token = await super().exchange_refresh_token(client, refresh_token, scopes)
+        if _is_identity_only((token.scope or "").split()):
+            raise TokenError(
+                "invalid_grant",
+                "This connection only granted your email address. Reconnect to grant Google Workspace access.",
+            )
+        return token
 
     def _prepare_scopes_for_upstream_refresh(self, scopes: List[str]) -> List[str]:
         """Refresh Google tokens without a ``scope`` parameter (Netalico patch).

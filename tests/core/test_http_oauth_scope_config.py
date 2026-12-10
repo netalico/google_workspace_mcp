@@ -593,3 +593,55 @@ def test_configure_server_for_http_skips_default_storage_log_with_backend(
 
     assert server_module.server.auth.client_storage is not None
     assert "FastMCP default encrypted FileTreeStore" not in caplog.text
+
+
+IDENTITY_ONLY = ["https://www.googleapis.com/auth/userinfo.email", "openid"]
+
+
+def test_is_identity_only():
+    assert server_module._is_identity_only(IDENTITY_ONLY)
+    assert server_module._is_identity_only(["email", "profile", "openid"])
+    assert not server_module._is_identity_only(
+        IDENTITY_ONLY + ["https://www.googleapis.com/auth/drive.readonly"]
+    )
+    assert not server_module._is_identity_only([])
+    assert not server_module._is_identity_only(None)
+
+
+@pytest.mark.asyncio
+async def test_identity_only_access_token_is_rejected(monkeypatch):
+    """Netalico 2026-12-10: a pre-v2.10 identity-only grant must 401 so Claude asks to reconnect."""
+    from mcp.server.auth.provider import AccessToken
+
+    provider = _make_workspace_google_provider()
+
+    async def fake_load(self, token):
+        return AccessToken(token=token, client_id="c", scopes=list(self._scopes))
+
+    monkeypatch.setattr(GoogleProvider, "load_access_token", fake_load)
+
+    provider._scopes = IDENTITY_ONLY
+    assert await provider.load_access_token("t") is None
+
+    provider._scopes = IDENTITY_ONLY + ["https://www.googleapis.com/auth/calendar"]
+    assert (await provider.load_access_token("t")).scopes == provider._scopes
+
+
+@pytest.mark.asyncio
+async def test_identity_only_refresh_is_refused(monkeypatch):
+    from mcp.server.auth.provider import TokenError
+    from mcp.shared.auth import OAuthToken
+
+    provider = _make_workspace_google_provider()
+    scope_box = {"scope": " ".join(IDENTITY_ONLY)}
+
+    async def fake_exchange(self, client, refresh_token, scopes):
+        return OAuthToken(access_token="a", token_type="Bearer", scope=scope_box["scope"])
+
+    monkeypatch.setattr(GoogleProvider, "exchange_refresh_token", fake_exchange)
+
+    with pytest.raises(TokenError):
+        await provider.exchange_refresh_token(None, None, [])
+
+    scope_box["scope"] += " https://www.googleapis.com/auth/drive"
+    assert (await provider.exchange_refresh_token(None, None, [])).access_token == "a"
