@@ -1,0 +1,157 @@
+# Netalico-only. THIS FILE DOES NOT EXIST UPSTREAM (netalico- prefix, like
+# netalico-deploy.yml). It lives on `main` only: GitHub fires schedules from the
+# default branch, and `main` is this fork's default. From 2026-10-02 to
+# 2026-12-21 it sat on `netalico-deploy` and never ran once.
+#
+# Weekly check of the connector the team uses (workspace-mcp.netalico.com):
+#   1. the last `Netalico deploy` run succeeded
+#   2. `netalico-deploy` is not more than one minor release behind upstream
+#      (taylorwilsdon/google_workspace_mcp). The fork once sat 435 commits and
+#      six minor releases behind, missing auth fixes, because nothing looked.
+#      "Minor release" counts distinct major.minor versions; patches never count.
+#
+# Either problem fails the run. GitHub emails a failed scheduled run to whoever
+# last edited the cron line. Silent when all is well. Never pushes or deploys.
+#
+# GitHub also switches schedules off after 60 days without activity in a public
+# repo, and `main` here goes longer than that between commits (it stopped
+# netalico-npm-audit.yml in December 2026). The first job re-enables both
+# weekly workflows on every run, which restarts that clock.
+name: Netalico upstream drift
+
+on:
+  schedule:
+    - cron: "17 13 * * 1" # Mondays 13:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-drift
+  cancel-in-progress: true
+
+env:
+  UPSTREAM: taylorwilsdon/google_workspace_mcp
+  DEPLOY_BRANCH: netalico-deploy
+  # Alert when the fork is MORE than this many minor releases behind.
+  MAX_MINOR_BEHIND: "1"
+
+jobs:
+  keep-schedules-on:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # enable workflows; this job runs no repo code
+    steps:
+      - name: Re-enable the weekly workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wf in netalico-upstream-drift.yml netalico-npm-audit.yml; do
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}/enable"
+          done
+
+  last-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: The last deploy succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          last=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/netalico-deploy.yml/runs?branch=${DEPLOY_BRANCH}&status=completed&per_page=20" \
+            --jq '[.workflow_runs[] | select(.conclusion != "cancelled" and .conclusion != "skipped")][0] | "\(.conclusion) \(.html_url)"')
+          echo "Last deploy: $last"
+          if [ "${last%% *}" != "success" ]; then
+            echo "::error::The last deploy of ${DEPLOY_BRANCH} did not succeed, so workspace-mcp.netalico.com may not match its source: $last"
+            exit 1
+          fi
+
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.DEPLOY_BRANCH }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Measure drift against upstream release tags
+        id: measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --quiet --no-tags "https://github.com/${UPSTREAM}.git" \
+            "+refs/tags/v*:refs/tags/upstream/v*" "+refs/heads/main:refs/remotes/upstream/main"
+
+          # Upstream release tags, plain vX.Y.Z only, highest first.
+          # (Tag names have no whitespace, so word-splitting into an array is safe.)
+          tags=($(git tag -l 'upstream/v*' | sed 's#^upstream/##' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -rV))
+          [ "${#tags[@]}" -gt 0 ] || { echo "::error::No upstream release tags found"; exit 1; }
+          latest="${tags[0]}"
+
+          # The fork's base release: the highest upstream tag already merged in.
+          base=""
+          for t in "${tags[@]}"; do
+            if git merge-base --is-ancestor "upstream/$t" HEAD; then base="$t"; break; fi
+          done
+          [ -n "$base" ] || { echo "::error::No upstream release tag is an ancestor of ${DEPLOY_BRANCH}"; exit 1; }
+
+          minor() { echo "$1" | sed -E 's/^v([0-9]+)\.([0-9]+)\..*/\1.\2/'; }
+          base_minor=$(minor "$base")
+          # Distinct major.minor lines released upstream that are newer than ours.
+          minors_behind=$(printf '%s\n' "${tags[@]}" | while read -r t; do minor "$t"; done \
+            | sort -uV | awk -v b="$base_minor" '
+                function gt(x, y,  a, c) { split(x, a, "."); split(y, c, ".");
+                  return (a[1]+0 > c[1]+0) || (a[1]+0 == c[1]+0 && a[2]+0 > c[2]+0) }
+                gt($0, b) { n++ } END { print n+0 }')
+          # Releases newer than the base that are not merged in yet.
+          newer=$(printf '%s\n' "${tags[@]}" | while read -r t; do
+            [ "$t" = "$base" ] && break
+            git merge-base --is-ancestor "upstream/$t" HEAD || echo "$t"; done | sort -V | tr '\n' ' ')
+          commits_behind=$(git rev-list --count "HEAD..upstream/$latest")
+          main_behind=$(git rev-list --count HEAD..upstream/main)
+          netalico_only=$(git log --oneline --no-merges "upstream/$latest..HEAD" | wc -l | tr -d ' ')
+
+          {
+            echo "latest=$latest"
+            echo "base=$base"
+            echo "minors_behind=$minors_behind"
+            echo "commits_behind=$commits_behind"
+            echo "main_behind=$main_behind"
+            echo "netalico_only=$netalico_only"
+            echo "newer=$newer"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Upstream drift"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| \`${DEPLOY_BRANCH}\` is based on | \`$base\` |"
+            echo "| Latest upstream release | \`$latest\` |"
+            echo "| Minor releases behind | $minors_behind (alert above $MAX_MINOR_BEHIND) |"
+            echo "| Commits behind \`$latest\` | $commits_behind |"
+            echo "| Commits behind upstream main | $main_behind |"
+            echo "| Netalico-only commits | $netalico_only |"
+            echo "| Unmerged releases | ${newer:-none} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail when too far behind
+        shell: bash
+        env:
+          LATEST: ${{ steps.measure.outputs.latest }}
+          BASE: ${{ steps.measure.outputs.base }}
+          MINORS_BEHIND: ${{ steps.measure.outputs.minors_behind }}
+        run: |
+          if [ "$MINORS_BEHIND" -gt "$MAX_MINOR_BEHIND" ]; then
+            echo "::error::${DEPLOY_BRANCH} is on upstream ${BASE}, ${MINORS_BEHIND} minor releases behind ${LATEST}. To catch up, follow 'Doing the next upstream merge' in NETALICO.md on ${DEPLOY_BRANCH}."
+            exit 1
+          fi
+          echo "Within threshold: on ${BASE}, latest is ${LATEST}."
