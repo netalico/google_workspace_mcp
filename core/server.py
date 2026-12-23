@@ -8,6 +8,7 @@ import logging
 import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, List, Optional, TypeVar, overload
 from importlib import metadata
 from urllib.parse import urlparse, ParseResult
@@ -1156,6 +1157,19 @@ def close_auth_provider() -> None:
             logger.warning("Failed to close authentication provider", exc_info=True)
 
 
+# Netalico: netalico-deploy.yml writes this file before it builds the image, so
+# the commit describes the code in the running container, not just the Worker.
+_DEPLOYED_COMMIT_FILE = Path(__file__).resolve().parent.parent / "DEPLOYED_COMMIT"
+
+
+def deployed_commit() -> Optional[str]:
+    """The git commit this image was built from; None outside a CI deploy."""
+    try:
+        return _DEPLOYED_COMMIT_FILE.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
 @server.custom_route("/", methods=["GET"])
 @server.custom_route("/health", methods=["GET"])
 async def health_check(request: Request):
@@ -1168,6 +1182,7 @@ async def health_check(request: Request):
             "status": "healthy",
             "service": "workspace-mcp",
             "version": version,
+            "commit": deployed_commit(),
             "transport": get_transport_mode(),
         }
     )

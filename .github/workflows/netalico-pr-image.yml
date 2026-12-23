@@ -32,6 +32,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record the commit in the image (as netalico-deploy.yml does)
+        run: git rev-parse HEAD > DEPLOYED_COMMIT
+
       - name: Build image (same Dockerfile wrangler deploys)
         run: docker build -t workspace-mcp:pr .
 
@@ -67,6 +70,12 @@ jobs:
           smoke /health '200' || rc=1
           smoke /.well-known/oauth-authorization-server '200' || rc=1
           smoke /mcp '401' || rc=1
+          # The weekly drift check compares this with the deploy branch.
+          got=$(curl -s http://localhost:8000/health | jq -r '.commit // "none"' || true)
+          if [ "$got" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::/health reports commit $got, expected $(git rev-parse HEAD)"
+            rc=1
+          fi
           # CIMD is off in production; the metadata must not advertise it.
           if curl -s http://localhost:8000/.well-known/oauth-authorization-server \
               | grep -q '"client_id_metadata_document_supported": *true'; then

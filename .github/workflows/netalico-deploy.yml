@@ -76,6 +76,12 @@ jobs:
       # without touching production. The Python app itself is covered by
       # upstream's pytest/ruff workflows.
 
+      # Read by /health inside the container (core/server.py), so the smoke check
+      # below and the weekly drift check on `main` can tell which commit runs.
+      # A laptop `wrangler deploy` has no such file and reports null.
+      - name: Record the commit in the image
+        run: git rev-parse HEAD > DEPLOYED_COMMIT
+
       # Builds the image from ../Dockerfile, pushes it to Cloudflare's registry,
       # then deploys. account_id is pinned in wrangler.jsonc, so only the token
       # is needed. Docker is preinstalled on ubuntu-latest.
@@ -117,6 +123,21 @@ jobs:
           # /health is public and answered by the Python app inside the
           # container, so a 200 proves the image booted, not just the Worker.
           smoke https://workspace-mcp.netalico.com/health '200'
+          # The old container can answer while the new one rolls out, so wait
+          # until /health reports the commit this run built.
+          want=$(git rev-parse HEAD)
+          got=""
+          for i in $(seq 1 60); do
+            got=$(curl -s --max-time 15 https://workspace-mcp.netalico.com/health | jq -r '.commit // "none"' 2>/dev/null || true)
+            [ "$got" = "$want" ] && break
+            echo "try $i: running commit ${got:-unknown} (want $want)"
+            sleep 10
+          done
+          if [ "$got" != "$want" ]; then
+            echo "::error::Production still runs commit ${got:-unknown}, not $want"
+            exit 1
+          fi
+          echo "ok   running commit $got"
           # OAuth metadata is public; it needs the OAuth proxy initialised.
           smoke https://workspace-mcp.netalico.com/.well-known/oauth-authorization-server '200'
           # /mcp without a token must be refused, never a 5xx.

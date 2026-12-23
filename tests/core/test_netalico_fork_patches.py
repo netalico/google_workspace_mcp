@@ -1,9 +1,11 @@
 """Guards for the Netalico fork's patches, so an upstream merge that drops one fails CI.
 
 Covers: WORKSPACE_MCP_OAUTH_PROXY_ENABLE_CIMD, MissingOnInvalidKeyWrapper (the
-Firestore invalid-key guard) and the 30-day external-provider session cap.
+Firestore invalid-key guard), the 30-day external-provider session cap and the
+deployed commit on /health.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -103,3 +105,21 @@ async def test_missing_on_invalid_key_wrapper_reads_unstorable_keys_as_absent():
 
 def test_external_provider_session_cap_is_thirty_days():
     assert external_oauth_provider._MAX_SESSION_TIME == 30 * 24 * 60 * 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "expected"), [("abc123\n", "abc123"), ("\n", None), (None, None)]
+)
+async def test_health_reports_the_deployed_commit(
+    monkeypatch, tmp_path, content, expected
+):
+    path = tmp_path / "DEPLOYED_COMMIT"
+    if content is not None:
+        path.write_text(content)
+    monkeypatch.setattr(server_module, "_DEPLOYED_COMMIT_FILE", path)
+
+    response = await server_module.health_check(None)
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["commit"] == expected
