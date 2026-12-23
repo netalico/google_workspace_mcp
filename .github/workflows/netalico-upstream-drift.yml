@@ -5,12 +5,13 @@
 #
 # Weekly check of the connector the team uses (workspace-mcp.netalico.com):
 #   1. the last `Netalico deploy` run succeeded
-#   2. `netalico-deploy` is not more than one minor release behind upstream
+#   2. the commit /health reports has all the code on `netalico-deploy`
+#   3. `netalico-deploy` is not more than one minor release behind upstream
 #      (taylorwilsdon/google_workspace_mcp). The fork once sat 435 commits and
 #      six minor releases behind, missing auth fixes, because nothing looked.
 #      "Minor release" counts distinct major.minor versions; patches never count.
 #
-# Either problem fails the run. GitHub emails a failed scheduled run to whoever
+# Any of them fails the run. GitHub emails a failed scheduled run to whoever
 # last edited the cron line. Silent when all is well. Never pushes or deploys.
 #
 # GitHub also switches schedules off after 60 days without activity in a public
@@ -70,6 +71,45 @@ jobs:
             echo "::error::The last deploy of ${DEPLOY_BRANCH} did not succeed, so workspace-mcp.netalico.com may not match its source: $last"
             exit 1
           fi
+
+  deployed-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HEALTH_URL: https://workspace-mcp.netalico.com/health
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.DEPLOY_BRANCH }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # netalico-deploy.yml writes the commit into the image, so this is what
+      # the container runs, not what the last workflow run claims.
+      - name: Production runs the code on the deploy branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          body=$(curl -fsS --max-time 30 --retry 5 --retry-delay 20 --retry-all-errors "$HEALTH_URL")
+          running=$(jq -r '.commit // ""' <<<"$body")
+          head=$(git rev-parse HEAD)
+          echo "Running: ${running:-not reported}. ${DEPLOY_BRANCH}: $head"
+          if ! [[ "$running" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::workspace-mcp.netalico.com does not say which commit it runs, so it was not deployed by the Netalico deploy workflow. Run that workflow on ${DEPLOY_BRANCH}."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$running" HEAD 2>/dev/null; then
+            echo "::error::workspace-mcp.netalico.com runs $running, which is not on ${DEPLOY_BRANCH}."
+            exit 1
+          fi
+          # Same paths netalico-deploy.yml ignores: they never trigger a deploy.
+          behind=$(git diff --name-only "$running" HEAD -- . ':(exclude)*.md' ':(exclude)docs/**' ':(exclude).github/**')
+          if [ -n "$behind" ]; then
+            echo "$behind"
+            echo "::error::workspace-mcp.netalico.com runs $running, which is missing code on ${DEPLOY_BRANCH} ($(wc -l <<<"$behind" | tr -d ' ') files changed since). Run the Netalico deploy workflow on ${DEPLOY_BRANCH}."
+            exit 1
+          fi
+          echo "Up to date."
 
   drift:
     runs-on: ubuntu-latest
